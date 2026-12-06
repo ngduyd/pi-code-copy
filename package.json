@@ -1,0 +1,20 @@
+{
+  "name": "pi-code-copy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Click-to-copy buttons for fenced code blocks in Pi's TUI",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test \"test/*.test.ts\""
+  },
+  "files": [
+    "index.ts",
+    "blocks.ts",
+    "README.md"
+  ]
+}
