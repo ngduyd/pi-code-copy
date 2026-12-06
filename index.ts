@@ -1,6 +1,13 @@
 import { copyToClipboard, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Markdown, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import { collectCodeTexts, findFences, LABEL, normalizeCode, placeLabel } from "./blocks.ts";
+import {
+	type Card,
+	type Paint,
+	collectCodeTexts,
+	decorateFence,
+	findFences,
+	LABEL,
+} from "./blocks.ts";
 
 const PATCH = Symbol.for("pi.code-copy.patch");
 const STATE = Symbol.for("pi.code-copy.state");
@@ -9,16 +16,9 @@ const BUTTON = "left";
 
 type Lines = readonly string[];
 
-interface Region {
-	line: number;
-	start: number;
-	end: number;
-	code: string;
-}
-
 interface State {
 	owner: Owner;
-	regions: Region[];
+	cards: Card[];
 	hovered: number | undefined;
 }
 
@@ -26,6 +26,7 @@ interface Owner {
 	tui: TUI;
 	copy(text: string): Promise<void>;
 	notify(message: string, isError: boolean): void;
+	paint: Paint;
 }
 
 interface MouseEvent {
@@ -38,7 +39,6 @@ interface MouseEvent {
 interface MarkdownLike {
 	cachedTokens?: { deref(): { tokens: readonly unknown[] } | undefined };
 	render(width: number): Lines;
-	renderToken(token: unknown, width: number, nextTokenType?: string, styleContext?: unknown): string[];
 	handleMouse?: (event: MouseEvent) => unknown;
 	invalidate?: () => void;
 }
@@ -47,9 +47,9 @@ interface Patch {
 	active: boolean;
 	owners: Set<Owner>;
 	originalRender: MarkdownLike["render"];
-	originalRenderToken: MarkdownLike["renderToken"];
 	originalHandleMouse?: MarkdownLike["handleMouse"];
-	pressed?: { markdown: MarkdownLike; region: Region };
+	pressed?: { markdown: MarkdownLike; card: Card };
+	touched: Set<WeakRef<MarkdownLike>>;
 }
 
 function currentPatch(): Patch | undefined {
@@ -62,36 +62,43 @@ function activeOwner(patch: Patch): Owner | undefined {
 	return undefined;
 }
 
-function decorate(
-	component: MarkdownLike,
-	lines: Lines,
-	hovered: number | undefined,
-): { lines: string[]; regions: Region[] } {
-	const fences = findFences(lines, stripTerminalSequences);
-	const codes = collectCodeTexts(component.cachedTokens?.deref()?.tokens ?? []);
-	const out = lines.slice();
-	const regions: Region[] = [];
-	fences.forEach((fence, index) => {
-		const source = out[fence.closeLine];
-		const code = codes[index];
-		if (source === undefined || code === undefined) return;
-		const placement = placeLabel(source, LABEL, visibleWidth, hovered === fence.closeLine);
-		if (!placement) return;
-		out[fence.closeLine] = placement.line;
-		regions.push({
-			line: fence.closeLine,
-			start: placement.start,
-			end: placement.end,
-			code: normalizeCode(code),
-		});
-	});
-	return { lines: out, regions };
+function hitCard(cards: readonly Card[], event: MouseEvent): Card | undefined {
+	return cards.find(
+		(card) =>
+			event.y === card.button.line &&
+			event.x >= card.button.start &&
+			event.x < card.button.end,
+	);
 }
 
-function regionAt(state: State, event: MouseEvent): Region | undefined {
-	return state.regions.find(
-		(region) => region.line === event.y && event.x >= region.start && event.x < region.end,
-	);
+function decorate(
+	component: MarkdownLike,
+	width: number,
+	lines: Lines,
+	owner: Owner,
+	hovered: number | undefined,
+): { lines: string[]; cards: Card[] } {
+	const plain = lines.map(stripTerminalSequences);
+	const fences = findFences(plain);
+	const codes = collectCodeTexts(component.cachedTokens?.deref()?.tokens ?? []);
+	const out = lines.slice();
+	const cards: Card[] = [];
+	fences.forEach((fence, index) => {
+		const code = codes[index];
+		if (code === undefined) return;
+		const card = decorateFence(
+			out,
+			fence,
+			code,
+			LABEL,
+			visibleWidth,
+			owner.paint,
+			hovered === fence.openLine,
+			width,
+		);
+		if (card) cards.push(card);
+	});
+	return { lines: out, cards };
 }
 
 function eachMarkdown(root: unknown, visit: (component: MarkdownLike) => void): void {
@@ -116,13 +123,29 @@ function eachMarkdown(root: unknown, visit: (component: MarkdownLike) => void): 
 	walk(root);
 }
 
+export interface FrameStyles {
+	frame: (text: string) => string;
+	lang: (text: string) => string;
+	button: (text: string) => string;
+	buttonHovered: (text: string) => string;
+}
+
+export function makePaint(styles: FrameStyles): Paint {
+	return {
+		frame: styles.frame,
+		lang: styles.lang,
+		button: (text, hovered) => (hovered ? styles.buttonHovered(text) : styles.button(text)),
+	};
+}
+
 export function installCodeCopy(
 	tui: TUI,
+	styles: FrameStyles,
 	copy: (text: string) => Promise<void> = copyToClipboard,
 	notify: (message: string, isError: boolean) => void = () => {},
 ): () => void {
 	if (tui.mode !== "fullscreen") return () => {};
-	const owner: Owner = { tui, copy, notify };
+	const owner: Owner = { tui, copy, notify, paint: makePaint(styles) };
 	const target = Markdown.prototype as unknown as MarkdownLike;
 	let patch = currentPatch();
 	if (!patch) {
@@ -130,19 +153,21 @@ export function installCodeCopy(
 			active: true,
 			owners: new Set(),
 			originalRender: target.render,
-			originalRenderToken: target.renderToken,
 			originalHandleMouse: target.handleMouse,
+			touched: new Set(),
 		};
 		target.render = function render(this: MarkdownLike, width: number): Lines {
 			const active = activeOwner(created);
 			if (!active) return created.originalRender.call(this, width);
 			const state = (this as unknown as Record<symbol, State | undefined>)[STATE];
 			const previousHovered = state && state.owner === active ? state.hovered : undefined;
-			const decorated = decorate(this, created.originalRender.call(this, width), previousHovered);
+			created.touched.add(new WeakRef(this));
+			const rendered = created.originalRender.call(this, width);
+			const decorated = decorate(this, width, rendered, active, previousHovered);
 			(this as unknown as Record<symbol, State>)[STATE] = {
 				owner: active,
-				regions: decorated.regions,
-				hovered: decorated.regions.some((region) => region.line === previousHovered)
+				cards: decorated.cards,
+				hovered: decorated.cards.some((card) => card.openLine === previousHovered)
 					? previousHovered
 					: undefined,
 			};
@@ -154,30 +179,30 @@ export function installCodeCopy(
 			if (!active || !state || state.owner !== active) {
 				return created.originalHandleMouse?.call(this, event);
 			}
-			const region = regionAt(state, event);
+			const card = hitCard(state.cards, event);
 			if (event.type === "move") {
-				const hovered = region?.line;
+				const hovered = card?.openLine;
 				if (state.hovered === hovered) return undefined;
 				state.hovered = hovered;
 				this.invalidate?.();
 				active.tui.requestRender();
 				return { handled: true, render: true };
 			}
-			if (event.type === "press" && event.button === BUTTON && region) {
-				created.pressed = { markdown: this, region };
+			if (event.type === "press" && event.button === BUTTON && card) {
+				created.pressed = { markdown: this, card };
 				return { handled: true };
 			}
-			if (event.type === "click" && event.button === BUTTON && region) {
+			if (event.type === "click" && event.button === BUTTON && card) {
 				const pressed = created.pressed;
 				created.pressed = undefined;
 				const retargeted =
 					pressed !== undefined &&
 					(pressed.markdown !== this ||
-						pressed.region.line !== region.line ||
-						pressed.region.code !== region.code);
+						pressed.card.openLine !== card.openLine ||
+						pressed.card.code !== card.code);
 				if (!retargeted) {
-					void active.copy(region.code).then(
-						() => active.notify(`Copied ${region.code.split("\n").length} lines`, false),
+					void active.copy(card.code).then(
+						() => active.notify(`Copied ${card.code.split("\n").length} lines`, false),
 						(error: unknown) =>
 							active.notify(
 								`Copy failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -201,10 +226,13 @@ export function installCodeCopy(
 		if (held.owners.size > 0) return;
 		held.active = false;
 		target.render = held.originalRender;
-		target.renderToken = held.originalRenderToken;
 		if (held.originalHandleMouse) target.handleMouse = held.originalHandleMouse;
 		else delete (target as unknown as Record<string, unknown>).handleMouse;
 		delete (Markdown.prototype as unknown as Record<symbol, Patch | undefined>)[PATCH];
+		for (const ref of held.touched) ref.deref()?.invalidate?.();
+		held.touched.clear();
+		eachMarkdown(tui, (component) => component.invalidate?.());
+		tui.requestRender();
 	};
 }
 
@@ -221,11 +249,18 @@ export default function codeCopy(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx: ExtensionContext) => {
 		teardown();
 		if (ctx.mode !== "tui") return;
+		const theme = ctx.ui.theme;
+		const styles: FrameStyles = {
+			frame: (text) => theme.fg("borderMuted", text),
+			lang: (text) => theme.fg("muted", text),
+			button: (text) => theme.fg("muted", text),
+			buttonHovered: (text) => theme.style(text, { fg: "accent", bold: true }),
+		};
 		ctx.ui.setWidget(WIDGET_KEY, (tui: TUI) => {
 			if (attached !== tui) {
 				uninstall?.();
 				attached = tui;
-				uninstall = installCodeCopy(tui, copyToClipboard, (message, isError) =>
+				uninstall = installCodeCopy(tui, styles, copyToClipboard, (message, isError) =>
 					ctx.ui.notify(message, isError ? "error" : "info"),
 				);
 			}
