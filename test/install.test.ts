@@ -181,6 +181,17 @@ test("a resize between press and release still copies the pressed block", async 
 	dispose();
 });
 
+test("repeated renders register each component once", () => {
+	const dispose = installCodeCopy(createTui("fullscreen") as never, styles, async () => {}, () => {});
+	const component = new Markdown(single, 1, 0, theme);
+	for (let index = 0; index < 100; index += 1) component.render(60);
+	const patch = (Markdown.prototype as unknown as Record<symbol, { touched: Set<unknown> }>)[
+		Symbol.for("pi.code-copy.patch")
+	];
+	assert.equal(patch!.touched.size, 1);
+	dispose();
+});
+
 test("disposing restores the untouched Markdown renderer", () => {
 	const dispose = installCodeCopy(createTui("fullscreen") as never, styles, async () => {}, () => {});
 	const component = new Markdown(single, 1, 0, theme);
