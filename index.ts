@@ -50,6 +50,7 @@ interface Patch {
 	originalHandleMouse?: MarkdownLike["handleMouse"];
 	pressed?: { markdown: MarkdownLike; card: Card };
 	touched: Set<WeakRef<MarkdownLike>>;
+	registered: WeakSet<MarkdownLike>;
 }
 
 function currentPatch(): Patch | undefined {
@@ -155,13 +156,18 @@ export function installCodeCopy(
 			originalRender: target.render,
 			originalHandleMouse: target.handleMouse,
 			touched: new Set(),
+			registered: new WeakSet(),
 		};
 		target.render = function render(this: MarkdownLike, width: number): Lines {
 			const active = activeOwner(created);
 			if (!active) return created.originalRender.call(this, width);
 			const state = (this as unknown as Record<symbol, State | undefined>)[STATE];
 			const previousHovered = state && state.owner === active ? state.hovered : undefined;
-			created.touched.add(new WeakRef(this));
+			if (!created.registered.has(this)) {
+				created.registered.add(this);
+				for (const ref of created.touched) if (!ref.deref()) created.touched.delete(ref);
+				created.touched.add(new WeakRef(this));
+			}
 			const rendered = created.originalRender.call(this, width);
 			const decorated = decorate(this, width, rendered, active, previousHovered);
 			(this as unknown as Record<symbol, State>)[STATE] = {
